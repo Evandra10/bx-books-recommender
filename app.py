@@ -11,6 +11,7 @@ Struktur folder:
 
 Jalankan:  streamlit run app.py
 """
+import io
 from pathlib import Path
 
 import numpy as np
@@ -30,10 +31,19 @@ READ_KW = dict(sep=";", encoding="latin-1", on_bad_lines="skip", low_memory=Fals
 # ---------------------------------------------------------------------
 # 1. DATA & MODEL (logika sama dengan notebook)
 # ---------------------------------------------------------------------
+BOOK_COLS = ["ISBN", "Book-Title", "Book-Author", "Year-Of-Publication", "Publisher"]
+
+
 @st.cache_data(show_spinner="Memuat & membersihkan data...")
-def load_clean_data(min_user_ratings: int, min_book_ratings: int):
-    books = pd.read_csv(DATA_DIR / "BX-Books.csv", **READ_KW)
-    ratings = pd.read_csv(DATA_DIR / "BX-Book-Ratings.csv", **READ_KW)
+def load_clean_data(min_user_ratings: int, min_book_ratings: int,
+                    data_key: str, _books_bytes: bytes, _ratings_bytes: bytes):
+    # data_key dipakai sebagai kunci cache (bytes dengan awalan _ tidak di-hash)
+    books = pd.read_csv(io.BytesIO(_books_bytes), usecols=BOOK_COLS, **READ_KW)
+    ratings = pd.read_csv(io.BytesIO(_ratings_bytes), **READ_KW)
+    for col in ("User-ID", "ISBN", "Book-Rating"):
+        if col not in ratings.columns:
+            raise ValueError(f"Kolom '{col}' tidak ditemukan di file ratings. "
+                             "Pastikan file BX-Book-Ratings.csv (pemisah ';').")
 
     # Bersihkan tahun terbit
     books["Year-Of-Publication"] = pd.to_numeric(books["Year-Of-Publication"], errors="coerce")
@@ -73,8 +83,10 @@ def load_clean_data(min_user_ratings: int, min_book_ratings: int):
 
 
 @st.cache_resource(show_spinner="Membangun model CF & TF-IDF...")
-def build_models(min_user_ratings: int, min_book_ratings: int):
-    df_clean, n_explicit = load_clean_data(min_user_ratings, min_book_ratings)
+def build_models(min_user_ratings: int, min_book_ratings: int,
+                 data_key: str, _books_bytes: bytes, _ratings_bytes: bytes):
+    df_clean, n_explicit = load_clean_data(min_user_ratings, min_book_ratings,
+                                           data_key, _books_bytes, _ratings_bytes)
 
     book_cat = df_clean["Book-Title"].astype("category")
     user_cat = df_clean["User-ID"].astype("category")
@@ -181,9 +193,28 @@ def hbar(df, label_col, value_col, color="#1f77b4", hover=None, title=None):
 st.sidebar.title("📚 Book Recommender")
 st.sidebar.caption("Evandra Ryan Renata · 5003241111")
 
-missing = [f for f in ("BX-Books.csv", "BX-Book-Ratings.csv") if not (DATA_DIR / f).exists()]
-if missing:
-    st.error(f"File belum ada di folder `data/`: {', '.join(missing)}")
+st.sidebar.subheader("📁 Sumber data")
+up_books = st.sidebar.file_uploader("BX-Books.csv", type="csv", key="up_books")
+up_ratings = st.sidebar.file_uploader("BX-Book-Ratings.csv", type="csv", key="up_ratings")
+
+folder_ok = all((DATA_DIR / f).exists() for f in ("BX-Books.csv", "BX-Book-Ratings.csv"))
+
+if up_books and up_ratings:
+    books_bytes, ratings_bytes = up_books.getvalue(), up_ratings.getvalue()
+    data_key = f"upload-{up_books.name}-{len(books_bytes)}-{up_ratings.name}-{len(ratings_bytes)}"
+    st.sidebar.success("Memakai file yang diunggah")
+elif folder_ok:
+    books_bytes = (DATA_DIR / "BX-Books.csv").read_bytes()
+    ratings_bytes = (DATA_DIR / "BX-Book-Ratings.csv").read_bytes()
+    data_key = f"folder-{len(books_bytes)}-{len(ratings_bytes)}"
+    st.sidebar.info("Memakai file dari folder data/ (unggah file untuk menggantinya)")
+else:
+    st.title("📚 Dashboard Sistem Rekomendasi Buku")
+    if up_books or up_ratings:
+        st.warning("Unggah **kedua** file: BX-Books.csv dan BX-Book-Ratings.csv.")
+    else:
+        st.info("👈 Mulai dengan mengunggah **BX-Books.csv** dan **BX-Book-Ratings.csv** "
+                "di sidebar. Pemisah kolom harus `;` (format asli Book-Crossing).")
     st.stop()
 
 with st.sidebar.expander("⚙️ Parameter filter data", expanded=False):
@@ -191,7 +222,11 @@ with st.sidebar.expander("⚙️ Parameter filter data", expanded=False):
     min_b = st.number_input("Min. rating per buku", 1, 100, 10)
     st.caption("Default (5 & 10) sama dengan notebook. Mengubahnya akan membangun ulang model.")
 
-M = build_models(int(min_u), int(min_b))
+try:
+    M = build_models(int(min_u), int(min_b), data_key, books_bytes, ratings_bytes)
+except Exception as e:
+    st.error(f"Gagal memproses data: {e}")
+    st.stop()
 df, meta, titles, users = M["df"], M["meta"], M["titles"], M["users"]
 
 st.sidebar.metric("Buku", f"{len(titles):,}")
